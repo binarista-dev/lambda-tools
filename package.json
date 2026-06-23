@@ -1,0 +1,26 @@
+{
+  "name": "tool-notify",
+  "version": "1.0.0",
+  "description": "DBの状態をTeamsチャネルに通知するAWS Lambda",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist/ deployment.zip",
+    "predeploy": "command -v zip >/dev/null 2>&1 || { echo 'Error: zip command not found.'; exit 1; }",
+    "deploy": "npm run build && rm -f deployment.zip && zip -r deployment.zip dist/ node_modules/ package.json",
+    "test:local": "npm run build && node dist/index.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-lambda": "^3.470.0",
+    "pg": "^8.11.0"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.119",
+    "@types/node": "^20.8.0",
+    "@types/pg": "^8.11.0",
+    "typescript": "^5.2.0"
+  },
+  "keywords": ["aws", "lambda", "teams", "notification", "supabase", "postgresql"],
+  "author": "binarista-dev",
+  "license": "UNLICENSED"
+}

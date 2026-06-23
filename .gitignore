@@ -1,0 +1,10 @@
+node_modules/
+dist/
+deployment.zip
+.env
+.env.*
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+response.json
