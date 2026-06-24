@@ -1,9 +1,9 @@
 # =============================================================
 # tool-notify Lambda - Terraform
-# 環境ごとのデプロイは tfvars で切り替え
+# 1つのLambdaで全環境(stg2, prod)を実行する
 # Usage:
-#   terraform apply -var-file=envs/stg2.tfvars
-#   terraform apply -var-file=envs/prod.tfvars
+#   terraform init
+#   terraform apply -var-file=envs/main.tfvars
 # =============================================================
 
 terraform {
@@ -15,10 +15,9 @@ terraform {
     }
   }
 
-  # リモートステートはS3などに変更してください
   # backend "s3" {
   #   bucket = "your-terraform-state-bucket"
-  #   key    = "tool-notify/${var.env}/terraform.tfstate"
+  #   key    = "tool-notify/terraform.tfstate"
   #   region = "ap-northeast-1"
   # }
 }
@@ -31,20 +30,26 @@ provider "aws" {
 # Variables
 # =============================================================
 
-variable "env" {
-  description = "環境名 (stg2 or prod)"
-  type        = string
-}
-
 variable "aws_region" {
   description = "AWSリージョン"
   type        = string
   default     = "ap-northeast-1"
 }
 
-variable "database_url_secret_arn" {
-  description = "DATABASE_URL を格納した AWS Secrets Manager の ARN"
-  type        = string
+variable "stages" {
+  description = "実行する環境名リスト"
+  type        = list(string)
+  default     = ["stg2", "prod"]
+}
+
+variable "database_url_secret_arns" {
+  description = "環境名をキーとしたDB URL Secrets Manager ARN のマップ"
+  type        = map(string)
+  # 例:
+  # {
+  #   stg2 = "arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:tool-notify/stg2/db-url"
+  #   prod = "arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:tool-notify/prod/db-url"
+  # }
 }
 
 variable "notify_lambda_function_name" {
@@ -56,16 +61,31 @@ variable "notify_lambda_function_name" {
 variable "schedule_expression" {
   description = "EventBridgeスケジュール式 (UTC)"
   type        = string
-  default     = "cron(0 0 * * ? *)" # 毎日 09:00 JST
+  default     = "cron(5 0 * * ? *)" # 毎日 09:05 JST
+}
+
+# =============================================================
+# Secrets Manager から DATABASE_URL を取得
+# =============================================================
+
+data "aws_secretsmanager_secret_version" "db_urls" {
+  for_each  = var.database_url_secret_arns
+  secret_id = each.value
+}
+
+locals {
+  function_name = "tool-notify"
+
+  # DATABASE_URL_STG2, DATABASE_URL_PROD のかたちで環境変数を構築
+  db_env_vars = {
+    for stage, secret in data.aws_secretsmanager_secret_version.db_urls :
+    "DATABASE_URL_${upper(stage)}" => jsondecode(secret.secret_string)["DATABASE_URL"]
+  }
 }
 
 # =============================================================
 # Lambda Function
 # =============================================================
-
-locals {
-  function_name = "tool-notify-${var.env}"
-}
 
 resource "aws_lambda_function" "tool_notify" {
   filename         = "${path.module}/../deployment.zip"
@@ -77,48 +97,24 @@ resource "aws_lambda_function" "tool_notify" {
   timeout          = 300 # 5分
 
   environment {
-    variables = {
-      DATABASE_URL                = "" # Secrets Manager から取得する場合は空 → Lambda Extension 等で対応
-      NOTIFY_LAMBDA_FUNCTION_NAME = var.notify_lambda_function_name
-    }
+    variables = merge(
+      {
+        STAGES                      = join(",", var.stages)
+        NOTIFY_LAMBDA_FUNCTION_NAME = var.notify_lambda_function_name
+      },
+      local.db_env_vars
+    )
   }
 
   tags = {
-    Name        = local.function_name
-    Environment = var.env
-    Purpose     = "DB state notification to Teams"
+    Name    = local.function_name
+    Purpose = "DB state notification to Teams"
   }
-}
-
-# DATABASE_URL は SecretsManager を参照する場合の設定
-# Lambda の env 変数に直接入れたい場合は data.aws_secretsmanager_secret_version を使う
-data "aws_secretsmanager_secret_version" "db_url" {
-  secret_id = var.database_url_secret_arn
 }
 
 resource "aws_lambda_function_event_invoke_config" "tool_notify" {
-  function_name = aws_lambda_function.tool_notify.function_name
-
-  maximum_retry_attempts = 0 # スケジュール実行は1回限り
-}
-
-# DATABASE_URL を Lambda の環境変数に注入
-# （Secrets Manager から値を取得してLambdaに設定する）
-resource "null_resource" "update_env" {
-  depends_on = [aws_lambda_function.tool_notify]
-
-  triggers = {
-    secret_version = data.aws_secretsmanager_secret_version.db_url.version_id
-  }
-
-  provisioner "local-exec" {
-    command = <<-EOT
-      aws lambda update-function-configuration \
-        --function-name ${local.function_name} \
-        --environment "Variables={DATABASE_URL=${jsondecode(data.aws_secretsmanager_secret_version.db_url.secret_string)["DATABASE_URL"]},NOTIFY_LAMBDA_FUNCTION_NAME=${var.notify_lambda_function_name}}" \
-        --region ${var.aws_region}
-    EOT
-  }
+  function_name          = aws_lambda_function.tool_notify.function_name
+  maximum_retry_attempts = 0
 }
 
 # =============================================================
@@ -126,73 +122,52 @@ resource "null_resource" "update_env" {
 # =============================================================
 
 resource "aws_iam_role" "tool_notify_role" {
-  name = "tool-notify-${var.env}-role"
+  name = "${local.function_name}-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Action = "sts:AssumeRole"
-        Effect = "Allow"
-        Principal = {
-          Service = "lambda.amazonaws.com"
-        }
-      }
-    ]
+    Statement = [{
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+    }]
   })
-
-  tags = {
-    Environment = var.env
-  }
 }
 
 resource "aws_iam_role_policy" "tool_notify_policy" {
-  name = "tool-notify-${var.env}-policy"
+  name = "${local.function_name}-policy"
   role = aws_iam_role.tool_notify_role.id
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Effect = "Allow"
-        Action = [
-          "logs:CreateLogGroup",
-          "logs:CreateLogStream",
-          "logs:PutLogEvents"
-        ]
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "arn:aws:logs:*:*:*"
       },
       {
-        Effect = "Allow"
-        Action = [
-          "lambda:InvokeFunction"
-        ]
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
         Resource = "arn:aws:lambda:*:*:function:${var.notify_lambda_function_name}"
       },
       {
-        Effect = "Allow"
-        Action = [
-          "secretsmanager:GetSecretValue"
-        ]
-        Resource = var.database_url_secret_arn
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue"]
+        Resource = values(var.database_url_secret_arns)
       }
     ]
   })
 }
 
 # =============================================================
-# EventBridge (CloudWatch Events) スケジュール
+# EventBridge スケジュール
 # =============================================================
 
 resource "aws_cloudwatch_event_rule" "tool_notify_schedule" {
-  name                = "tool-notify-${var.env}-schedule"
-  description         = "tool-notify ${var.env} スケジュール実行"
+  name                = "${local.function_name}-schedule"
+  description         = "tool-notify スケジュール実行 (全環境)"
   schedule_expression = var.schedule_expression
-
-  tags = {
-    Name        = "tool-notify-${var.env}-schedule"
-    Environment = var.env
-  }
 }
 
 resource "aws_cloudwatch_event_target" "tool_notify_target" {

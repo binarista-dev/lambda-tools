@@ -15,58 +15,55 @@ export interface NotificationDefinition {
   formatMessage: (rows: NotificationResult[]) => string
 }
 
-export const notifications: NotificationDefinition[] = [
-  // =============================
-  // 例: アクティブユーザー数通知
-  // =============================
-  {
-    id: "active_users_daily",
-    title: "📊 DB日次レポート - アクティブユーザー",
-    sql: `
-      SELECT
-        COUNT(DISTINCT user_id) AS active_users,
-        DATE(created_at AT TIME ZONE 'Asia/Tokyo') AS date
-      FROM user_activities
-      WHERE created_at >= NOW() - INTERVAL '1 day'
-      GROUP BY DATE(created_at AT TIME ZONE 'Asia/Tokyo')
-      ORDER BY date DESC
-      LIMIT 1
-    `,
-    formatMessage: (rows) => {
-      if (rows.length === 0) {
-        return "データなし"
-      }
-      const row = rows[0]
-      return `集計日: ${row.date}\n- アクティブユーザー数: ${row.active_users}人`
+export function createNotifications(stage: string): NotificationDefinition[] {
+  return [
+    // =============================
+    // original_companies データ品質レポート
+    // =============================
+    {
+      id: "original_companies_data_quality",
+      title: `📊 [${stage}] original_companies データ品質レポート`,
+      sql: `
+        SELECT
+          COUNT(*)                                      AS total_count,
+          COUNT(employee_number)                        AS employee_present,
+          COUNT(*) - COUNT(employee_number)             AS employee_missing,
+          COUNT(capital_stock)                          AS capital_present,
+          COUNT(*) - COUNT(capital_stock)               AS capital_missing,
+          timezone('Asia/Tokyo', now())                 AS analyzed_at
+        FROM original_companies
+      `,
+      formatMessage: (rows) => {
+        if (rows.length === 0) return "データなし"
+        const r = rows[0]
+        const total = Number(r.total_count)
+        const pct = (n: number) => total > 0 ? ` (${Math.round((n / total) * 100)}%)` : ""
+        const analyzedAt = new Date(r.analyzed_at as string).toLocaleString("ja-JP", {
+          timeZone: "Asia/Tokyo",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+        return [
+          `環境: ${stage}`,
+          `集計日時: ${analyzedAt}`,
+          `全データ数: ${total.toLocaleString("ja-JP")} 件`,
+          "",
+          "【従業員数】",
+          `  有: ${Number(r.employee_present).toLocaleString("ja-JP")} 件${pct(Number(r.employee_present))}`,
+          `  無: ${Number(r.employee_missing).toLocaleString("ja-JP")} 件${pct(Number(r.employee_missing))}`,
+          "",
+          "【資本金 (capital_stock)】",
+          `  有: ${Number(r.capital_present).toLocaleString("ja-JP")} 件${pct(Number(r.capital_present))}`,
+          `  無: ${Number(r.capital_missing).toLocaleString("ja-JP")} 件${pct(Number(r.capital_missing))}`,
+        ].join("\n")
+      },
     },
-  },
 
-  // =============================
-  // 例: 新規登録数通知
-  // =============================
-  {
-    id: "new_registrations_daily",
-    title: "📊 DB日次レポート - 新規登録",
-    sql: `
-      SELECT
-        COUNT(*) AS new_users,
-        DATE(created_at AT TIME ZONE 'Asia/Tokyo') AS date
-      FROM users
-      WHERE created_at >= NOW() - INTERVAL '1 day'
-      GROUP BY DATE(created_at AT TIME ZONE 'Asia/Tokyo')
-      ORDER BY date DESC
-      LIMIT 1
-    `,
-    formatMessage: (rows) => {
-      if (rows.length === 0) {
-        return "データなし"
-      }
-      const row = rows[0]
-      return `集計日: ${row.date}\n- 新規登録数: ${row.new_users}人`
-    },
-  },
-
-  // =============================
-  // ここに通知を追加してください
-  // =============================
-]
+    // =============================
+    // ここに通知を追加してください
+    // =============================
+  ]
+}

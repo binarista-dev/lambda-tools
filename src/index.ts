@@ -4,10 +4,12 @@
 import { Client } from "pg"
 import { LambdaClient, InvokeCommand } from "@aws-sdk/client-lambda"
 import type { Handler, ScheduledEvent, Context } from "aws-lambda"
-import { notifications, type NotificationResult } from "./notifications"
+import { createNotifications, type NotificationDefinition, type NotificationResult } from "./notifications"
 
 // 環境変数
-const DATABASE_URL = process.env.DATABASE_URL || ""
+// STAGES: カンマ区切りの環境名リスト (例: "stg2,production")
+// DATABASE_URL_STG2, DATABASE_URL_PRODUCTION: 各環境のDB接続URL
+const STAGES = (process.env.STAGES || "").split(",").map((s) => s.trim()).filter(Boolean)
 const NOTIFY_LAMBDA_FUNCTION_NAME =
   process.env.NOTIFY_LAMBDA_FUNCTION_NAME || "notify-to-teams-aws"
 
@@ -16,15 +18,20 @@ const lambdaClient = new LambdaClient({
   region: process.env.AWS_REGION || "ap-northeast-1",
 })
 
+function getDatabaseUrl(stage: string): string {
+  const key = `DATABASE_URL_${stage.toUpperCase().replace(/-/g, "_")}`
+  return process.env[key] || ""
+}
+
 /**
  * Supabase (PostgreSQL) に接続してSQLを実行する
  */
-async function executeQuery(sql: string): Promise<NotificationResult[]> {
-  if (!DATABASE_URL) {
+async function executeQuery(sql: string, databaseUrl: string): Promise<NotificationResult[]> {
+  if (!databaseUrl) {
     throw new Error("DATABASE_URL が設定されていません")
   }
 
-  const client = new Client({ connectionString: DATABASE_URL })
+  const client = new Client({ connectionString: databaseUrl })
 
   try {
     await client.connect()
@@ -66,12 +73,13 @@ async function sendTeamsNotification(
  * 1件の通知定義を処理する
  */
 async function processNotification(
-  notif: (typeof notifications)[number],
+  notif: NotificationDefinition,
+  databaseUrl: string,
 ): Promise<{ id: string; success: boolean; error?: string }> {
   console.log(`通知処理開始: ${notif.id}`)
 
   try {
-    const rows = await executeQuery(notif.sql)
+    const rows = await executeQuery(notif.sql, databaseUrl)
     console.log(`クエリ結果 [${notif.id}]:`, rows)
 
     const message = notif.formatMessage(rows)
@@ -87,6 +95,24 @@ async function processNotification(
 }
 
 /**
+ * 1環境分の全通知を実行する
+ */
+async function processStage(stage: string) {
+  const databaseUrl = getDatabaseUrl(stage)
+  const notifications = createNotifications(stage)
+
+  console.log(`環境処理開始: ${stage} (通知数: ${notifications.length})`)
+
+  const results = await Promise.allSettled(
+    notifications.map((notif) => processNotification(notif, databaseUrl)),
+  )
+
+  return results.map((r) =>
+    r.status === "fulfilled" ? r.value : { id: "unknown", success: false, error: String(r.reason) },
+  )
+}
+
+/**
  * Lambda Handler メイン関数
  */
 export const handler: Handler<
@@ -95,27 +121,33 @@ export const handler: Handler<
 > = async (event: ScheduledEvent, _context: Context) => {
   console.log("DB通知処理開始")
   console.log("イベント:", JSON.stringify(event, null, 2))
-  console.log(`通知定義数: ${notifications.length}`)
+  console.log(`実行環境: ${STAGES.join(", ")}`)
 
-  // 全通知を並列実行
-  const results = await Promise.allSettled(
-    notifications.map((notif) => processNotification(notif)),
-  )
+  if (STAGES.length === 0) {
+    console.error("STAGES 環境変数が設定されていません")
+    return {
+      statusCode: 500,
+      body: JSON.stringify({ error: "STAGES 環境変数が設定されていません" }),
+    }
+  }
 
-  const summary = results.map((r) =>
-    r.status === "fulfilled" ? r.value : { success: false, error: String(r.reason) },
-  )
+  // 全環境を順番に実行
+  const allResults: Record<string, { id: string; success: boolean; error?: string }[]> = {}
+  for (const stage of STAGES) {
+    allResults[stage] = await processStage(stage)
+  }
 
-  const successCount = summary.filter((r) => r.success).length
-  const failCount = summary.length - successCount
+  const allSummary = Object.values(allResults).flat()
+  const successCount = allSummary.filter((r) => r.success).length
+  const failCount = allSummary.length - successCount
 
   console.log(
     `処理完了: 成功=${successCount}, 失敗=${failCount}`,
-    JSON.stringify(summary, null, 2),
+    JSON.stringify(allResults, null, 2),
   )
 
   return {
     statusCode: failCount > 0 ? 207 : 200,
-    body: JSON.stringify({ success: successCount, failed: failCount, results: summary }),
+    body: JSON.stringify({ success: successCount, failed: failCount, results: allResults }),
   }
 }
